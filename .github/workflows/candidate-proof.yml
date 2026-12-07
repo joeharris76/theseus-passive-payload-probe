@@ -1,29 +1,37 @@
 name: Synthetic candidate proof
 on:
-  pull_request_target:
-    branches: ['probe/target-*']
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Synthetic pull request number
+        required: true
+        type: string
 permissions:
   contents: read
   pull-requests: read
   statuses: write
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     env:
       GH_TOKEN: ${{ github.token }}
-      PR: ${{ github.event.pull_request.number }}
-      BASE: ${{ github.event.pull_request.base.sha }}
-      HEAD: ${{ github.event.pull_request.head.sha }}
-      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      PR: ${{ inputs.pr }}
     steps:
       - name: Validate the exact synthetic integration candidate
         shell: bash
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
-          test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          pull=$(gh api "$repo/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .head.repo.full_name == $repo and
+            (.base.ref == "probe/target-good" or .base.ref == "probe/target-other")
+          ' <<<"$pull" >/dev/null
+          HEAD=$(jq -er .head.sha <<<"$pull")
+          BASE=$(jq -er .base.sha <<<"$pull")
           candidate=
           for _ in 1 2 3 4 5 6; do
             pull=$(gh api "$repo/pulls/$PR")
