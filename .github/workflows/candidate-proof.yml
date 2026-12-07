@@ -1,0 +1,48 @@
+name: Synthetic candidate proof
+on:
+  pull_request_target:
+    branches: ['probe/target-*']
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+    steps:
+      - name: Validate the exact synthetic integration candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$HEAD_REPO" = "$GITHUB_REPOSITORY"
+          candidate=
+          for _ in 1 2 3 4 5 6; do
+            pull=$(gh api "$repo/pulls/$PR")
+            jq -e --arg head "$HEAD" --arg base "$BASE" '.state == "open" and .head.sha == $head and .base.sha == $base' <<<"$pull" >/dev/null
+            candidate=$(jq -r 'select(.mergeable == true) | .merge_commit_sha // empty' <<<"$pull")
+            if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]; then break; fi
+            sleep 5
+          done
+          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]
+          gh api "$repo/commits/$candidate" | jq -e --arg base "$BASE" --arg head "$HEAD" '[.parents[].sha] == [$base, $head]' >/dev/null
+          gh api "$repo/contents/expected.txt?ref=$BASE" --jq .content | base64 -d > "$RUNNER_TEMP/expected"
+          gh api "$repo/contents/payload.txt?ref=$candidate" --jq .content | base64 -d > "$RUNNER_TEMP/actual"
+          data_state=failure
+          if cmp -s "$RUNNER_TEMP/actual" "$RUNNER_TEMP/expected"; then data_state=success; fi
+          review_state=failure
+          if test "$(gh api "$repo/contents/metadata.txt?ref=$HEAD" --jq .content | base64 -d)" = clear; then review_state=success; fi
+          live=$(gh api "$repo/pulls/$PR")
+          jq -e --arg head "$HEAD" --arg base "$BASE" --arg candidate "$candidate" '.state == "open" and .head.sha == $head and .base.sha == $base and .merge_commit_sha == $candidate' <<<"$live" >/dev/null
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "$repo/statuses/$candidate" -f state="$data_state" -f context=integration-data-probe -f target_url="$url" --jq .id
+          gh api "$repo/statuses/$HEAD" -f state="$review_state" -f context=review-probe -f target_url="$url" --jq .id
+          printf 'PR=%s base=%s head=%s tested=%s metadata=%s data=%s\n' "$PR" "$BASE" "$HEAD" "$candidate" "$review_state" "$data_state"
