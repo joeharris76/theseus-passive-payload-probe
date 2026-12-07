@@ -29,11 +29,13 @@ jobs:
           pull=$(gh api "$repo/pulls/$PR")
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .state == "open" and .head.repo.full_name == $repo and
-            (.base.ref == "probe/strict-good" or .base.ref == "probe/strict-other")
+            (.base.ref | IN("probe/strict-good", "probe/strict-other", "probe/strict-recut"))
           ' <<<"$pull" >/dev/null
           head=$(jq -er .head.sha <<<"$pull")
+          base_ref=$(jq -er .base.ref <<<"$pull")
           base=$(jq -er .base.sha <<<"$pull")
           [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "$repo/git/ref/heads/$base_ref" --jq .object.sha)" = "$base"
           if ! gh api "$repo/commits/$head" | jq -e --arg base "$base" '[.parents[].sha] == [$base]' >/dev/null; then
             echo '::error::The PR base is not the sole parent. No head status is published.'
             exit 1
@@ -42,8 +44,24 @@ jobs:
           gh api "$repo/contents/payload.txt?ref=$head" --jq .content | base64 -d > "$RUNNER_TEMP/actual"
           data_state=failure
           if cmp -s "$RUNNER_TEMP/actual" "$RUNNER_TEMP/expected"; then data_state=success; fi
+          if test "$base_ref" = probe/strict-recut; then
+            retained=decde036bfeec7a34a5388f5352908715959ef5f
+            gh api "$repo/contents/payload.txt?ref=$retained" --jq .content | base64 -d > "$RUNNER_TEMP/retained"
+            gh api "$repo/contents/recut-metadata.txt?ref=$head" --jq .content | base64 -d > "$RUNNER_TEMP/metadata"
+            printf 'base=%s\n' "$base" > "$RUNNER_TEMP/regenerated"
+            if ! cmp -s "$RUNNER_TEMP/actual" "$RUNNER_TEMP/retained" || ! cmp -s "$RUNNER_TEMP/metadata" "$RUNNER_TEMP/regenerated"; then
+              data_state=failure
+            fi
+            printf 'Retained payload SHA-256: '
+            sha256sum "$RUNNER_TEMP/retained" | cut -d' ' -f1
+          fi
           review_state=failure
           if test "$(gh api "$repo/contents/metadata.txt?ref=$head" --jq .content | base64 -d)" = clear; then review_state=success; fi
+          if test "$base_ref" = probe/strict-recut; then
+            reviews=$(gh api --paginate --slurp "$repo/pulls/$PR/reviews")
+            blocked=$(jq -r --arg head "$head" 'flatten | any(.commit_id == $head and .state == "COMMENTED" and .body == "Synthetic blocking finding recorded without an inline thread.")' <<<"$reviews")
+            if test "$blocked" = true; then review_state=failure; fi
+          fi
           live=$(gh api "$repo/pulls/$PR")
           jq -e --arg head "$head" --arg base "$base" '.state == "open" and .head.sha == $head and .base.sha == $base' <<<"$live" >/dev/null
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
