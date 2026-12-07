@@ -9,7 +9,7 @@ on:
         type: string
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   statuses: write
 jobs:
   verify:
@@ -29,7 +29,7 @@ jobs:
           pull=$(gh api "$repo/pulls/$PR")
           jq -e --arg repo "$GITHUB_REPOSITORY" '
             .state == "open" and .head.repo.full_name == $repo and
-            (.base.ref | IN("probe/strict-good", "probe/strict-other", "probe/strict-recut"))
+            (.base.ref | IN("probe/strict-good", "probe/strict-other", "probe/strict-recut", "probe/strict-review"))
           ' <<<"$pull" >/dev/null
           head=$(jq -er .head.sha <<<"$pull")
           base_ref=$(jq -er .base.ref <<<"$pull")
@@ -57,7 +57,7 @@ jobs:
           fi
           review_state=failure
           if test "$(gh api "$repo/contents/metadata.txt?ref=$head" --jq .content | base64 -d)" = clear; then review_state=success; fi
-          if test "$base_ref" = probe/strict-recut; then
+          if [[ "$base_ref" = probe/strict-recut || "$base_ref" = probe/strict-review ]]; then
             reviews=$(gh api --paginate --slurp "$repo/pulls/$PR/reviews")
             blocked=$(jq -r --arg head "$head" 'flatten | any(.commit_id == $head and .state == "COMMENTED" and .body == "Synthetic blocking finding recorded without an inline thread.")' <<<"$reviews")
             if test "$blocked" = true; then review_state=failure; fi
@@ -67,5 +67,11 @@ jobs:
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh api "$repo/statuses/$head" -f state="$data_state" -f context=results-data -f target_url="$url" --jq .id
           gh api "$repo/statuses/$head" -f state="$review_state" -f context=review-probe -f target_url="$url" --jq .id
+          if test "$base_ref" = probe/strict-review; then
+            event=REQUEST_CHANGES
+            if [[ "$review_state" = success && "$data_state" = success ]]; then event=APPROVE; fi
+            gh api "$repo/pulls/$PR/reviews" -f commit_id="$head" -f event="$event" \
+              -f body="Native sandbox decision: $event." --jq '{state,user:.user.login}'
+          fi
           printf 'PR=%s parent=%s head=%s metadata=%s data=%s\n' "$PR" "$base" "$head" "$review_state" "$data_state"
           test "$data_state" = success && test "$review_state" = success
