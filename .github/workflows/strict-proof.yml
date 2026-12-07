@@ -1,0 +1,53 @@
+name: Strict synthetic head proof
+run-name: Strict synthetic head proof (PR ${{ inputs.pr }})
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Synthetic pull request number
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ inputs.pr }}
+    steps:
+      - name: Verify synthetic bytes against the candidate's sole parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          pull=$(gh api "$repo/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .head.repo.full_name == $repo and
+            (.base.ref == "probe/strict-good" or .base.ref == "probe/strict-other")
+          ' <<<"$pull" >/dev/null
+          head=$(jq -er .head.sha <<<"$pull")
+          base=$(jq -er .base.sha <<<"$pull")
+          [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
+          if ! gh api "$repo/commits/$head" | jq -e --arg base "$base" '[.parents[].sha] == [$base]' >/dev/null; then
+            echo '::error::The PR base is not the sole parent. No head status is published.'
+            exit 1
+          fi
+          gh api "$repo/contents/expected.txt?ref=$base" --jq .content | base64 -d > "$RUNNER_TEMP/expected"
+          gh api "$repo/contents/payload.txt?ref=$head" --jq .content | base64 -d > "$RUNNER_TEMP/actual"
+          data_state=failure
+          if cmp -s "$RUNNER_TEMP/actual" "$RUNNER_TEMP/expected"; then data_state=success; fi
+          review_state=failure
+          if test "$(gh api "$repo/contents/metadata.txt?ref=$head" --jq .content | base64 -d)" = clear; then review_state=success; fi
+          live=$(gh api "$repo/pulls/$PR")
+          jq -e --arg head "$head" --arg base "$base" '.state == "open" and .head.sha == $head and .base.sha == $base' <<<"$live" >/dev/null
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "$repo/statuses/$head" -f state="$data_state" -f context=results-data -f target_url="$url" --jq .id
+          gh api "$repo/statuses/$head" -f state="$review_state" -f context=review-probe -f target_url="$url" --jq .id
+          printf 'PR=%s parent=%s head=%s metadata=%s data=%s\n' "$PR" "$base" "$head" "$review_state" "$data_state"
+          test "$data_state" = success && test "$review_state" = success
